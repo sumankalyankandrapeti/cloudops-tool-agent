@@ -1,9 +1,22 @@
-import hashlib
-import json
-from datetime import datetime, timezone
-from pathlib import Path
+import os
+from pydantic import ValidationError
+from approval import ApprovalManager
+from runbook_search import HybridRunbookSearcher
+from ticket_store import get_ticket_store, make_idempotency_key
+from validators import (
+    APPROVED_SERVICES,
+    CreateTicketInput,
+    RunbookSearchInput,
+    ServiceMetricsInput,
+)
 
-TICKETS_FILE = Path("tickets.json")
+APPROVALS = ApprovalManager(default_ttl_seconds=120)
+TICKET_STORE = get_ticket_store()
+RUNBOOK_SEARCHER = HybridRunbookSearcher(
+    region=os.getenv("AWS_REGION", "us-east-1"),
+    enable_embeddings=os.getenv("ENABLE_EMBEDDINGS", "true").lower() == "true",
+    enable_rerank=os.getenv("ENABLE_RERANK", "true").lower() == "true",
+)
 
 ACTIVE_INCIDENTS = [
     {
@@ -44,130 +57,26 @@ SERVICE_METRICS = {
     },
 }
 
-RUNBOOKS = [
-    {
-        "service": "payments-api",
-        "topic": "502 errors and high latency after deploy",
-        "steps": (
-            "1. Confirm error_rate_pct > 2% and recent deploy within 30 minutes. "
-            "2. Check DB connection pool saturation in CloudWatch. "
-            "3. Shift ALB traffic back to previous Blue target group (v2.4.9). "
-            "4. Open a P1 incident ticket with deploy version and metrics."
-        ),
-    },
-    {
-        "service": "search-service",
-        "topic": "cache miss increase",
-        "steps": (
-            "1. Check Redis eviction count and TTL settings. "
-            "2. Monitor for 15 minutes; escalate only if error_rate_pct > 2%."
-        ),
-    },
-]
-
-
-def _load_tickets() -> dict:
-    if not TICKETS_FILE.exists():
-        return {}
-    return json.loads(TICKETS_FILE.read_text(encoding="utf-8"))
-
-
-def _save_tickets(data: dict) -> None:
-    TICKETS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
-
-
-def list_active_incidents() -> dict:
-    return {"count": len(ACTIVE_INCIDENTS), "incidents": ACTIVE_INCIDENTS}
-
-
-def get_service_metrics(service_name: str) -> dict:
-    key = service_name.strip().lower()
-    if key not in SERVICE_METRICS:
-        # Structured error hint lets the agent recover gracefully on its next step!
-        return {
-            "error": f"Unknown service '{service_name}'.",
-            "valid_services": sorted(SERVICE_METRICS.keys()),
-            "hint": "Call get_service_metrics again using one of valid_services.",
-        }
-    return {"service": key, **SERVICE_METRICS[key]}
-
-
-def search_runbook(query: str) -> dict:
-    tokens = set(query.lower().split())
-    matches = []
-    for rb in RUNBOOKS:
-        haystack = f"{rb['service']} {rb['topic']} {rb['steps']}".lower()
-        score = sum(1 for t in tokens if t in haystack)
-        if score > 0:
-            matches.append((score, rb))
-    matches.sort(key=lambda x: x[0], reverse=True)
-    if not matches:
-        return {"matches": [], "message": "No matching runbook found."}
-    return {"matches": [m[1] for m in matches[:2]]}
-
-
-def create_ticket(service_name: str, severity: str, summary: str, allow_write: bool = False) -> dict:
-    # CRITICAL: Authorization comes from server-side app state, NEVER from model args!
-    if not allow_write:
-        return {
-            "status": "blocked_needs_approval",
-            "message": (
-                "Ticket creation was paused because write approval is disabled. "
-                "Present the proposed ticket details to the user and ask them to enable "
-                "'Approve write actions (create_ticket)' in the sidebar."
-            ),
-            "proposed_ticket": {
-                "service_name": service_name,
-                "severity": severity,
-                "summary": summary,
-            },
-        }
-
-    # Idempotency key prevents duplicate tickets if an agent retries the same action
-    raw_key = json.dumps(
-        {"service": service_name.lower(), "severity": severity.upper(), "summary": summary.strip().lower()},
-        sort_keys=True,
-    )
-    idem_key = hashlib.sha256(raw_key.encode()).hexdigest()[:12]
-
-    tickets = _load_tickets()
-    if idem_key in tickets:
-        return {"status": "duplicate_prevented", "ticket": tickets[idem_key]}
-
-    ticket = {
-        "ticket_id": f"TKT-{len(tickets) + 101}",
-        "idempotency_key": idem_key,
-        "service_name": service_name.lower(),
-        "severity": severity.upper(),
-        "summary": summary.strip(),
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
-    tickets[idem_key] = ticket
-    _save_tickets(tickets)
-    return {"status": "created", "ticket": ticket}
-
-
-# Tool schemas sent to Bedrock Converse API
 TOOL_CONFIG = {
     "tools": [
         {
             "toolSpec": {
                 "name": "list_active_incidents",
-                "description": "List all currently active production incidents. Use first when the user asks what is broken or ongoing.",
+                "description": "List all currently active production incidents. Use first when asked what is broken.",
                 "inputSchema": {"json": {"type": "object", "properties": {}}},
             }
         },
         {
             "toolSpec": {
                 "name": "get_service_metrics",
-                "description": "Fetch live health status, error rate, p95 latency, CPU, and last deploy for a single microservice.",
+                "description": "Fetch live health metrics for one approved microservice.",
                 "inputSchema": {
                     "json": {
                         "type": "object",
                         "properties": {
                             "service_name": {
                                 "type": "string",
-                                "description": "Exact lowercase microservice name, e.g. payments-api",
+                                "description": f"Approved service name: {', '.join(sorted(APPROVED_SERVICES))}",
                             }
                         },
                         "required": ["service_name"],
@@ -178,14 +87,14 @@ TOOL_CONFIG = {
         {
             "toolSpec": {
                 "name": "search_runbook",
-                "description": "Search internal incident runbooks for recommended troubleshooting and rollback steps.",
+                "description": "Hybrid BM25 + semantic search with reranking across internal incident runbooks.",
                 "inputSchema": {
                     "json": {
                         "type": "object",
                         "properties": {
                             "query": {
                                 "type": "string",
-                                "description": "Service name and symptom keywords, e.g. payments-api 502 latency",
+                                "description": "Symptom, service name, or error keywords",
                             }
                         },
                         "required": ["query"],
@@ -196,7 +105,7 @@ TOOL_CONFIG = {
         {
             "toolSpec": {
                 "name": "create_ticket",
-                "description": "Create an incident ticket. Only call when the user explicitly requests opening a ticket or runbook requires escalation.",
+                "description": "Create an incident ticket. Requires single-use human approval bound to exact arguments.",
                 "inputSchema": {
                     "json": {
                         "type": "object",
@@ -214,18 +123,71 @@ TOOL_CONFIG = {
 }
 
 
-def execute_tool(name: str, tool_input: dict, allow_write: bool) -> dict:
-    if name == "list_active_incidents":
-        return list_active_incidents()
-    if name == "get_service_metrics":
-        return get_service_metrics(tool_input.get("service_name", ""))
-    if name == "search_runbook":
-        return search_runbook(tool_input.get("query", ""))
-    if name == "create_ticket":
-        return create_ticket(
-            service_name=tool_input.get("service_name", "unknown"),
-            severity=tool_input.get("severity", "P3"),
-            summary=tool_input.get("summary", ""),
-            allow_write=allow_write,
-        )
-    return {"error": f"Unknown tool '{name}'."}
+def execute_tool(
+    name: str,
+    tool_input: dict,
+    *,
+    user_id: str,
+    session_id: str,
+    approval_id: str | None = None,
+) -> dict:
+    try:
+        if name == "list_active_incidents":
+            return {"count": len(ACTIVE_INCIDENTS), "incidents": ACTIVE_INCIDENTS}
+
+        if name == "get_service_metrics":
+            validated = ServiceMetricsInput.model_validate(tool_input)
+            return {"service": validated.service_name, **SERVICE_METRICS[validated.service_name]}
+
+        if name == "search_runbook":
+            validated = RunbookSearchInput.model_validate(tool_input)
+            return RUNBOOK_SEARCHER.search(validated.query, top_k=2)
+
+        if name == "create_ticket":
+            validated = CreateTicketInput.model_validate(tool_input)
+            args = validated.model_dump()
+
+            ok, reason = APPROVALS.verify_and_consume(
+                approval_id=approval_id,
+                user_id=user_id,
+                session_id=session_id,
+                tool_name="create_ticket",
+                args=args,
+            )
+            if not ok:
+                return {
+                    "status": "approval_required",
+                    "reason": reason,
+                    "proposed_action": {"tool_name": "create_ticket", "args": args},
+                    "message": (
+                        "Ticket creation paused. Exact single-use human approval bound to these "
+                        "exact arguments is required before executing create_ticket."
+                    ),
+                }
+
+            idem_key = make_idempotency_key(user_id=user_id, session_id=session_id, **args)
+            return TICKET_STORE.create_atomic(
+                idempotency_key=idem_key,
+                user_id=user_id,
+                **args,
+            )
+
+        return {
+            "recoverable_error": True,
+            "error": f"Unknown tool '{name}'.",
+            "hint": "Use only tools declared in TOOL_CONFIG.",
+        }
+    except ValidationError as exc:
+        return {
+            "recoverable_error": True,
+            "error": "Tool input validation failed.",
+            "approved_services": sorted(APPROVED_SERVICES),
+            "details": [e["msg"] for e in exc.errors()],
+            "hint": "Fix the invalid fields and retry the tool call.",
+        }
+    except Exception as exc:
+        return {
+            "recoverable_error": False,
+            "terminal_error": True,
+            "error": f"Unexpected tool execution failure: {exc}",
+        }
