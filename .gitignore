@@ -6,5 +6,6 @@ __pycache__/
 .pytest_cache/
 tickets.db
 tickets.json
+approvals.db
 .DS_Store
 Thumbs.db

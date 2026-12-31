@@ -1,6 +1,6 @@
 import os
 from pydantic import ValidationError
-from approval import ApprovalManager
+from approval import get_approval_store
 from runbook_search import HybridRunbookSearcher
 from ticket_store import get_ticket_store, make_idempotency_key
 from validators import (
@@ -10,7 +10,7 @@ from validators import (
     ServiceMetricsInput,
 )
 
-APPROVALS = ApprovalManager(default_ttl_seconds=120)
+APPROVALS = get_approval_store()
 TICKET_STORE = get_ticket_store()
 RUNBOOK_SEARCHER = HybridRunbookSearcher(
     region=os.getenv("AWS_REGION", "us-east-1"),

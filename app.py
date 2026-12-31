@@ -2,13 +2,14 @@ import os
 import uuid
 import streamlit as st
 from agent import run_agent
+from auth import AuthenticationError, authenticate_user
 from tools import APPROVALS, TICKET_STORE, execute_tool
 
-st.set_page_config(page_title="CloudOps AI Agent v2 (Hardened)", page_icon="🛡️", layout="wide")
-st.title("🛡️ CloudOps Incident Helper Agent — v2 Hardened")
+st.set_page_config(page_title="CloudOps AI Agent v3 (Production Hardened)", page_icon="🛡️", layout="wide")
+st.title("🛡️ CloudOps Incident Helper Agent — v3 Production Hardened")
 st.caption(
-    "Scoped Expiring Approvals · Atomic Idempotency (DynamoDB / SQLite) · "
-    "Backoff + StopReason Handling · Hybrid Runbook RAG · Pydantic Validation"
+    "Verified Cognito/OIDC Auth · Persistent Atomic Approvals (DynamoDB/SQLite) · "
+    "Logical TTL Expiry · Recent-Tickets GSI · Backoff + StopReason · Hybrid RAG · Pydantic"
 )
 
 if "session_id" not in st.session_state:
@@ -20,11 +21,38 @@ if "last_prompt" not in st.session_state:
 if "issued_approval" not in st.session_state:
     st.session_state.issued_approval = None
 
+auth_mode = os.getenv("AUTH_MODE", "local_demo").lower()
+
 with st.sidebar:
-    st.header("Identity & Backend")
-    user_id = st.text_input("Authenticated User ID", value="suman@company.com")
-    st.code(f"session_id: {st.session_state.session_id}")
-    st.code(f"ticket_backend: {os.getenv('TICKET_BACKEND', 'sqlite')}")
+    st.header("Authentication & Backends")
+
+    bearer_token = None
+    if auth_mode in {"cognito", "oidc"}:
+        # In production behind ALB/reverse proxy, pass the verified Authorization header
+        bearer_token = st.text_input("Cognito / OIDC Bearer Token", type="password")
+        st.caption("Identity is derived strictly from the verified JWT (`sub` / `email`).")
+    else:
+        st.warning(
+            "**Local Demo Auth Mode** (`AUTH_MODE=local_demo`). "
+            "Identity is fixed server-side (no editable user ID field). "
+            "Set `AUTH_MODE=cognito` with `OIDC_ISSUER_URL` & `OIDC_CLIENT_ID` for SSO."
+        )
+
+    try:
+        current_user = authenticate_user(bearer_token=bearer_token)
+    except AuthenticationError as exc:
+        st.error(f"Authentication required: {exc}")
+        st.stop()
+
+    st.success(f"Signed in as: `{current_user.email}`")
+    st.code(
+        f"user_id: {current_user.user_id}\n"
+        f"provider: {current_user.auth_provider}\n"
+        f"session_id: {st.session_state.session_id}\n"
+        f"approval_backend: {os.getenv('APPROVAL_BACKEND', 'sqlite')}\n"
+        f"ticket_backend: {os.getenv('TICKET_BACKEND', 'sqlite')}"
+    )
+
     model_id = st.selectbox("Bedrock Model", ["amazon.nova-lite-v1:0", "amazon.nova-micro-v1:0"])
     max_steps = st.slider("MAX_STEPS Circuit Breaker", 2, 10, 6)
     if st.button("New Session"):
@@ -47,7 +75,7 @@ if st.button("Run Agent", type="primary") and prompt.strip():
     with st.spinner("Running hardened agent loop..."):
         st.session_state.last_result = run_agent(
             user_prompt=prompt.strip(),
-            user_id=user_id,
+            user_id=current_user.user_id,
             session_id=st.session_state.session_id,
             model_id=model_id,
             max_steps=max_steps,
@@ -73,14 +101,15 @@ if result:
             f"Output tokens: {result['output_tokens']}"
         )
 
-        # Exact-argument, single-use, 120s expiring human approval card
+        # Persistent, atomic, single-use, 120s expiring approval card
         pending = result.get("pending_approval")
         if pending:
             st.divider()
             st.warning(
-                "⏸️ **Single-Use Expiring Approval Required**\n\n"
-                "Approval is cryptographically bound to **these exact arguments**, your "
-                f"`user_id` (`{user_id}`), and `session_id` (`{st.session_state.session_id}`) for **120 seconds**."
+                "⏸️ **Atomic Single-Use Approval Required**\n\n"
+                "Stored persistently in the approval backend and transitioned atomically "
+                "`PENDING → CONSUMED` for **these exact arguments**, verified "
+                f"`user_id` (`{current_user.user_id}`), and `session_id` (`{st.session_state.session_id}`)."
             )
             st.json(pending)
 
@@ -88,16 +117,15 @@ if result:
             with c1:
                 if st.button("✅ Approve & Execute This Exact Ticket", type="primary"):
                     approval = APPROVALS.issue(
-                        user_id=user_id,
+                        user_id=current_user.user_id,
                         session_id=st.session_state.session_id,
                         tool_name=pending["tool_name"],
                         args=pending["args"],
-                        ttl_seconds=120,
                     )
                     exec_res = execute_tool(
                         pending["tool_name"],
                         pending["args"],
-                        user_id=user_id,
+                        user_id=current_user.user_id,
                         session_id=st.session_state.session_id,
                         approval_id=approval["approval_id"],
                     )
@@ -111,8 +139,8 @@ if result:
             st.json(st.session_state.issued_approval)
             if st.session_state.issued_approval.get("status") == "created":
                 st.caption(
-                    f"TTL retention active (`expires_at={st.session_state.issued_approval['ticket']['expires_at']}`). "
-                    "Trying to reuse the same approval token is automatically rejected!"
+                    f"Ticket TTL expires_at=`{st.session_state.issued_approval['ticket']['expires_at']}` "
+                    "(logical expiry enforced in PutItem condition, independent of async TTL sweep)."
                 )
 
     with col_trace:
@@ -136,9 +164,9 @@ if result:
                 st.error(f"Step {item['step']} · 🛑 {item.get('error_type', item['type'])}")
 
 st.divider()
-with st.expander("Stored Tickets (Atomic Store View)"):
+with st.expander("Recent Tickets (Indexed GSI / SQLite Query)"):
     recent = TICKET_STORE.list_recent(limit=10)
     if recent:
         st.dataframe(recent, use_container_width=True)
     else:
-        st.caption("No tickets stored yet.")
+        st.caption("No unexpired tickets stored yet.")
